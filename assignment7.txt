@@ -1,0 +1,156 @@
+Module 7 Assignment: Query Processing (PostgreSQL 16 empirical testing)
+
+Environment and setup used for thorough testing
+- Installed PostgreSQL 16 locally.
+- Loaded schema from DDL.sql and data from largeRelationsInsertFile.sql into database cs6550.
+- Collected optimizer statistics with ANALYZE.
+- Verified base cardinalities used by plans: student=2,000; takes=30,000; section=100; time_slot=20.
+- For each required query, captured both EXPLAIN (estimated plan) and EXPLAIN ANALYZE (actual runtime behavior).
+
+================================================================================
+Q1
+Query:
+SELECT *
+FROM student
+INNER JOIN takes ON student.ID = takes.ID;
+
+Observed estimated plan in PostgreSQL default settings (big database):
+- Hash Join
+  - Seq Scan on takes
+  - Hash built from Seq Scan on student
+
+Why PostgreSQL chose Hash Join in this run:
+1) Both relations are relatively small/moderate and fully scanned anyway.
+2) Hash join avoids sorting cost and can be cheaper than merge join when no order is required by the query output.
+3) Cost model estimated this as the least-cost alternative.
+
+How to observe Merge Join (as requested by the assignment prompt):
+- With planner switches:
+  SET enable_hashjoin=off;
+  SET enable_nestloop=off;
+  EXPLAIN ...
+- Then plan becomes:
+  Merge Join
+    -> Index Scan using student_pkey on student
+    -> Index Scan using takes_pkey on takes
+
+(1) Why merge join is used in the merge-join plan:
+- Join predicate is equality on ID, which is merge-join compatible.
+- Both inputs can be delivered in join-key order from B-tree indexes (student_pkey, takes_pkey where ID is leading key).
+
+(2) Why there is no explicit Sort step before merge join:
+- The index scans already output tuples ordered by ID.
+- Since inputs are already sorted on the merge key, explicit Sort nodes are unnecessary.
+
+================================================================================
+Q2
+Query:
+SELECT *
+FROM student
+INNER JOIN takes ON student.ID = takes.ID
+WHERE student.name = 'Fonseca';
+
+Case A: only primary key on student.ID exists (no index on student.name)
+Observed estimated plan:
+- Nested Loop
+  - Seq Scan on student with filter name='Fonseca'
+  - Bitmap Heap Scan on takes using takes_pkey by matching student.ID
+
+Selection strategy (A1 to A9) for searching student.name:
+- A1: linear/scan-based search (no index on name, so table scan with predicate filter).
+
+Case B: create non-clustered index on student.name
+Command:
+CREATE INDEX idx_student_name ON student(name);
+ANALYZE student;
+
+Observed estimated plan:
+- Nested Loop
+  - Index Scan using idx_student_name on student (Index Cond: name='Fonseca')
+  - Bitmap Heap Scan on takes using takes_pkey
+
+Selection strategy (A1 to A9) with non-clustered index on name:
+- A5: secondary index equality search (equality on a non-key/secondary indexed attribute).
+
+Difference between plans:
+- Access method for student changes from Seq Scan to Index Scan.
+- Join shape remains Nested Loop because qualifying student rows are very few; probing takes by PK prefix is cheap.
+- Estimated cost drops (from ~92.99 to ~61.29 in this run).
+
+================================================================================
+Q3
+Tables:
+A(A1,A2,A3,A4) varchar(50), 1,000,000 rows
+B(B1,B2,B3) varchar(50), 2,000,000 rows
+No PK/FK, no indexes.
+
+Query:
+SELECT *
+FROM A
+INNER JOIN B ON A.A1 = B.B1 AND A.A2 = B.B2;
+
+Observed estimated plan (synthetic test tables A_vc, B_vc with required sizes):
+- Parallel Gather
+  - Merge Join on (B1,B2) = (A1,A2)
+    - Sort + Parallel Seq Scan on B_vc
+    - Materialize + Sort + Seq Scan on A_vc
+
+Which join is used and why:
+- Merge Join is chosen in this run.
+- Reason: large equi-join on two attributes; optimizer found sort+merge with parallelism cost-effective.
+- Since no indexes exist, explicit Sort nodes appear to prepare both sides for merge.
+- (Hash join is also a common candidate for this shape; here PostgreSQL’s cost model chose merge join.)
+
+================================================================================
+Q4
+Tables:
+A(A1,A2,A3,A4) int, 100 rows
+B(B1,B2,B3) int, 200 rows
+No PK/FK, no indexes.
+
+Query:
+SELECT *
+FROM A
+INNER JOIN B ON A.A1 = B.B1;
+
+Observed estimated plan (synthetic A_int, B_int):
+- Hash Join
+  - Seq Scan on B_int
+  - Hash built from Seq Scan on A_int
+
+Which join is used and why:
+- Hash Join is chosen.
+- Reason: equi-join with tiny relations; building a small in-memory hash table is very cheap and avoids sort overhead.
+- No index exists, so indexed nested-loop is not applicable.
+
+================================================================================
+Q5
+Query:
+SELECT * FROM section
+INNER JOIN takes
+  ON section.sec_id = takes.sec_id
+ AND section.course_id = takes.course_id
+ AND section.year = takes.year
+ AND section.semester = takes.semester
+INNER JOIN time_slot
+  ON section.time_slot_id = time_slot.time_slot_id;
+
+Observed estimated plan (big database):
+- Hash Join (top)
+  - Left input: Hash Join between takes and section (4-column equi-join)
+    - Seq Scan on takes
+    - Hash built from Seq Scan on section
+  - Right input: Hash built from Seq Scan on time_slot
+
+Join types and reasoning:
+1) section ⋈ takes : Hash Join
+   - Multi-column equi-join; takes is much larger than section.
+   - Building hash on small section and probing with takes is efficient.
+
+2) (section⋈takes) ⋈ time_slot : Hash Join
+   - Equi-join on time_slot_id with very small time_slot table.
+   - Hashing tiny time_slot then probing intermediate result minimizes cost.
+
+No nested-loop/merge selected here because:
+- No selective index path beats scanning + hashing for these cardinalities.
+- Sorting for merge would add avoidable overhead for this workload.
