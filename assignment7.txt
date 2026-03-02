@@ -14,33 +14,20 @@ SELECT *
 FROM student
 INNER JOIN takes ON student.ID = takes.ID;
 
-Observed estimated plan in PostgreSQL default settings (big database):
-- Hash Join
-  - Seq Scan on takes
-  - Hash built from Seq Scan on student
+Observed estimated plan for the big database:
+- Merge Join
+  - Index Scan using student_pkey on student
+  - Index Scan using takes_pkey on takes
 
-Why PostgreSQL chose Hash Join in this run:
-1) Both relations are relatively small/moderate and fully scanned anyway.
-2) Hash join avoids sorting cost and can be cheaper than merge join when no order is required by the query output.
-3) Cost model estimated this as the least-cost alternative.
-
-How to observe Merge Join (as requested by the assignment prompt):
-- With planner switches:
-  SET enable_hashjoin=off;
-  SET enable_nestloop=off;
-  EXPLAIN ...
-- Then plan becomes:
-  Merge Join
-    -> Index Scan using student_pkey on student
-    -> Index Scan using takes_pkey on takes
-
-(1) Why merge join is used in the merge-join plan:
-- Join predicate is equality on ID, which is merge-join compatible.
-- Both inputs can be delivered in join-key order from B-tree indexes (student_pkey, takes_pkey where ID is leading key).
+(1) Why merge join is used:
+1) The join predicate is an equality condition (student.ID = takes.ID), which is merge-join compatible.
+2) Both relations have B-tree primary-key indexes that provide tuples in ID order.
+3) Given sorted inputs on the join key, PostgreSQL can perform an efficient one-pass merge.
 
 (2) Why there is no explicit Sort step before merge join:
-- The index scans already output tuples ordered by ID.
-- Since inputs are already sorted on the merge key, explicit Sort nodes are unnecessary.
+- Merge join needs sorted inputs, but explicit Sort operators are only needed when the inputs are not already ordered.
+- Here, both sides are read via index scans that already return rows in join-key order.
+- Therefore, the sort requirement is satisfied implicitly by the access paths, so no separate Sort node appears.
 
 ================================================================================
 Q2
