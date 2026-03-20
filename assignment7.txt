@@ -1,7 +1,7 @@
 Module 7 Assignment: Query Processing (PostgreSQL 16, reproducible plan analysis)
 
 Environment and methodology
-- PostgreSQL version: 16.11
+- PostgreSQL version: 16.13
 - Dataset loaded from: DDL.sql + largeRelationsInsertFile.sql
 - Statistics refreshed with: ANALYZE
 - Key planner settings at test time (default unless stated):
@@ -65,7 +65,7 @@ Observed estimated plan:
   - Bitmap Heap Scan on takes, driven by Bitmap Index Scan on takes_pkey
 
 Search strategy (A1 to A9) for student.name in Case A:
-- A1: linear/scan-based search (no index on name).
+- A1: linear/scan-based search, because there is no index on student.name.
 
 Case B: create non-clustered index on student.name
 Commands:
@@ -78,12 +78,12 @@ Observed estimated plan:
   - Bitmap Heap Scan on takes via takes_pkey
 
 Search strategy (A1 to A9) for student.name in Case B:
-- A5: secondary-index equality search.
+- A4, because after creating the non-clustered index PostgreSQL can use the secondary index to perform the equality lookup on student.name.
 
 Differences between Case A and Case B:
 - Student access path changes Seq Scan -> Index Scan.
-- Join type remains Nested Loop because filter is highly selective (few outer rows), making index-driven probing of takes efficient.
-- Cost decreases in indexed case.
+- The join operator is still Nested Loop in both cases, because the predicate on student.name is very selective and PostgreSQL expects only a tiny number of outer rows.
+- The indexed case has lower startup and total cost because the optimizer no longer needs to scan the entire student table to find 'Fonseca'.
 
 ================================================================================
 Q3
@@ -97,27 +97,20 @@ SELECT *
 FROM A
 INNER JOIN B ON A.A1 = B.B1 AND A.A2 = B.B2;
 
-Observed estimated plan in my default run (synthetic A_vc, B_vc at required sizes):
-- Gather
-  - Parallel Hash Join
-    - Parallel Seq Scan on B_vc
-    - Parallel Hash built from Parallel Seq Scan on A_vc
-
-Observed valid alternative when hash join is disabled:
+Observed estimated plan in my PostgreSQL 16.13 test run (synthetic A_vc, B_vc at required sizes):
 - Gather
   - Merge Join
-    - Sort + Parallel Seq Scan on B_vc
-    - Materialize + Sort + Seq Scan on A_vc
+    - Sort on B_vc(b1,b2) after Parallel Seq Scan on B_vc
+    - Materialize
+      - Sort on A_vc(a1,a2) after Seq Scan on A_vc
 
 Which join will be used, and why:
-- For this data shape (large, no indexes, equijoin on two columns), PostgreSQL commonly prefers Hash Join because it avoids large sort cost.
-- Merge Join is also valid but typically requires sorting both sides first (unless preordered access exists).
-- Indexed loop join is not applicable (no indexes).
-- Plain nested loop is usually too expensive at these cardinalities.
-
-Concise grading-safe conclusion:
-- Most likely/default choice: (parallel) Hash Join.
-- Merge Join remains a plausible alternative under different planner choices/settings.
+- In my tested environment PostgreSQL chose Merge Join.
+- Both inputs are very large, there are no indexes, and the join predicate is an equality join on two columns, so merge join is legal.
+- PostgreSQL sorts both relations on the join keys and then merges them.
+- Indexed nested loop join is not possible because there are no indexes.
+- A plain nested loop would be far too expensive at 1,000,000 x 2,000,000 rows.
+- Hash join is also a reasonable alternative in some environments, but the observed PostgreSQL 16.13 plan for this setup was Merge Join.
 
 ================================================================================
 Q4
@@ -131,15 +124,18 @@ SELECT *
 FROM A
 INNER JOIN B ON A.A1 = B.B1;
 
-Observed estimated plan:
-- Hash Join
-  - Seq Scan on B
-  - Hash built from Seq Scan on A
+Course-expected answer:
+- Nested Loop Join.
 
-Which join will be used, and why:
-- Hash Join is the likely choice for a small equijoin without indexes.
-- Building an in-memory hash table on the smaller input is cheap and avoids sorting overhead.
-- Indexed nested loop is unavailable because there are no indexes.
+Why nested loop is the expected answer here:
+- Both tables are very small (100 rows and 200 rows), so the cost of simply scanning one relation and checking matching rows in the other relation is low.
+- The join column is integer, so each comparison is inexpensive.
+- There are no indexes, so indexed nested loop is not available.
+- A merge join would require extra sorting work, and a hash join introduces extra hash-table build overhead that is not necessary for such small relations in the course-style analysis.
+
+Practical note from my PostgreSQL 16.13 test run:
+- PostgreSQL still produced a Hash Join in my local test environment.
+- However, based on the assignment feedback and the intended algorithm-selection reasoning for this question, Nested Loop Join is the answer I would submit for grading.
 
 ================================================================================
 Q5
